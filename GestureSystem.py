@@ -79,6 +79,25 @@ MODE_ACTIONS = {
     },
 }
 
+MODE_SELECT_ACTIONS = {
+    "POINT": ("SET_MODE_NAVIGATION", "Switch to Navigation"),
+    "PEACE": ("SET_MODE_ACCESSIBILITY", "Switch to Accessibility"),
+    "THUMBS_UP": ("SET_MODE_DESKTOP", "Switch to Desktop"),
+    "FIST": ("CANCEL_MODE_SELECT", "Cancel mode select"),
+}
+
+MODE_ACTION_TARGETS = {
+    "SET_MODE_NAVIGATION": "navigation",
+    "SET_MODE_ACCESSIBILITY": "accessibility",
+    "SET_MODE_DESKTOP": "desktop",
+}
+
+MODE_ACTION_SOURCE_GESTURES = {
+    action_id: gesture
+    for gesture, (action_id, _label) in MODE_SELECT_ACTIONS.items()
+    if action_id in MODE_ACTION_TARGETS
+}
+
 SYSTEM_ACTION_LABELS = {
     "NEXT_ITEM": "Next item",
     "PREVIOUS_ITEM": "Previous item",
@@ -689,29 +708,60 @@ class GestureCommandRouter:
         self.frames_held = 0
         self.triggered_for_hold = False
         self.last_executed_at: dict[str, float] = {}
+        self.mode_select_active = False
+        self.mode_select_started_at = 0.0
+        self.mode_select_frames = max(self.activation_frames * 2, self.activation_frames + 8)
+        self.mode_select_timeout_seconds = 6.0
+        self.suppressed_gesture: Optional[str] = None
 
-    def set_mode(self, mode: str) -> None:
+    def set_mode(self, mode: str, suppressed_gesture: Optional[str] = None) -> None:
         if mode not in MODE_ACTIONS:
             raise ValueError(f"Unsupported mode: {mode}")
 
         self.mode = mode
-        self.reset_hold()
+        self.reset_hold(clear_suppression=False)
+        self.suppressed_gesture = suppressed_gesture
 
-    def reset_hold(self) -> None:
+    def reset_hold(self, clear_suppression: bool = True) -> None:
         self.current_gesture = "UNKNOWN"
         self.frames_held = 0
         self.triggered_for_hold = False
+        self.mode_select_active = False
+        self.mode_select_started_at = 0.0
+        if clear_suppression:
+            self.suppressed_gesture = None
 
     def update(self, stable_gesture: str, now: float) -> CommandEvent:
+        if self.suppressed_gesture is not None:
+            if stable_gesture == self.suppressed_gesture:
+                self.current_gesture = stable_gesture
+                self.frames_held = 0
+                self.triggered_for_hold = False
+                return CommandEvent(
+                    action_id=None,
+                    label="Release gesture to arm mode actions",
+                    progress=1.0,
+                    executed=False,
+                    blocked_reason="Release gesture",
+                )
+
+            self.suppressed_gesture = None
+            self.current_gesture = "UNKNOWN"
+            self.frames_held = 0
+            self.triggered_for_hold = False
+
         if stable_gesture != self.current_gesture:
             self.current_gesture = stable_gesture
             self.frames_held = 0
             self.triggered_for_hold = False
 
+        if self.mode_select_active:
+            return self._update_mode_select(stable_gesture, now)
+
         action_info = MODE_ACTIONS[self.mode].get(stable_gesture)
         if action_info is None:
             if stable_gesture == "OPEN_PALM":
-                return CommandEvent(None, "Ready / no action", 0.0, False)
+                return self._update_mode_select_arming(now)
 
             if self.mode == "navigation" and stable_gesture == "POINT":
                 return CommandEvent(None, "Pointer control active", 0.0, False)
@@ -766,6 +816,77 @@ class GestureCommandRouter:
             )
 
         self.last_executed_at[action_id] = now
+        return CommandEvent(action_id, label, progress, True)
+
+    def _update_mode_select_arming(self, now: float) -> CommandEvent:
+        if self.triggered_for_hold:
+            return CommandEvent(
+                action_id="MODE_SELECT",
+                label="Mode select: point navigation / peace accessibility / thumbs desktop",
+                progress=1.0,
+                executed=False,
+            )
+
+        self.frames_held += 1
+        progress = min(self.frames_held / self.mode_select_frames, 1.0)
+        if self.frames_held < self.mode_select_frames:
+            return CommandEvent(
+                action_id="MODE_SELECT",
+                label="Hold open palm for mode select",
+                progress=progress,
+                executed=False,
+            )
+
+        self.mode_select_active = True
+        self.mode_select_started_at = now
+        self.triggered_for_hold = True
+        return CommandEvent(
+            action_id="MODE_SELECT",
+            label="Mode select: point navigation / peace accessibility / thumbs desktop",
+            progress=1.0,
+            executed=False,
+        )
+
+    def _update_mode_select(self, stable_gesture: str, now: float) -> CommandEvent:
+        if now - self.mode_select_started_at > self.mode_select_timeout_seconds:
+            self.reset_hold()
+            return CommandEvent(
+                action_id=None,
+                label="Mode select timed out",
+                progress=0.0,
+                executed=False,
+                blocked_reason="Timed out",
+            )
+
+        action_info = MODE_SELECT_ACTIONS.get(stable_gesture)
+        if action_info is None:
+            return CommandEvent(
+                action_id="MODE_SELECT",
+                label="Choose mode: point navigation / peace accessibility / thumbs desktop",
+                progress=1.0 if stable_gesture == "OPEN_PALM" else 0.0,
+                executed=False,
+            )
+
+        action_id, label = action_info
+        if self.triggered_for_hold:
+            return CommandEvent(
+                action_id=action_id,
+                label=label,
+                progress=1.0,
+                executed=False,
+                blocked_reason="Release gesture to re-arm",
+            )
+
+        self.frames_held += 1
+        progress = min(self.frames_held / self.activation_frames, 1.0)
+        if self.frames_held < self.activation_frames:
+            return CommandEvent(action_id, label, progress, False)
+
+        self.triggered_for_hold = True
+        if action_id == "CANCEL_MODE_SELECT":
+            self.mode_select_active = False
+            self.mode_select_started_at = 0.0
+
         return CommandEvent(action_id, label, progress, True)
 
 
@@ -1167,20 +1288,11 @@ class CameraGestureApp:
                     self._reset_tracking_state("Gesture and command history cleared.")
                     self.command_history.clear()
                 if key == ord("1"):
-                    self.command_router.set_mode("navigation")
-                    self.pointer_controller.reset()
-                    self.scroll_controller.reset()
-                    self._set_status_message("Mode changed to Navigation.")
+                    self._change_mode("navigation")
                 if key == ord("2"):
-                    self.command_router.set_mode("accessibility")
-                    self.pointer_controller.reset()
-                    self.scroll_controller.reset()
-                    self._set_status_message("Mode changed to Accessibility.")
+                    self._change_mode("accessibility")
                 if key == ord("3"):
-                    self.command_router.set_mode("desktop")
-                    self.pointer_controller.reset()
-                    self.scroll_controller.reset()
-                    self._set_status_message("Mode changed to Desktop workflows.")
+                    self._change_mode("desktop")
                 if key == ord("v"):
                     self.preview_visible = not self.preview_visible
                     state = "visible" if self.preview_visible else "hidden"
@@ -1380,6 +1492,7 @@ class CameraGestureApp:
             tracking_active
             and pointer_landmark is not None
             and self.command_router.mode == "navigation"
+            and not self.command_router.mode_select_active
             and stable_gesture == "POINT"
             and raw_gesture != "PINCH"
             and self.pointer_controller.enabled
@@ -1396,13 +1509,19 @@ class CameraGestureApp:
             tracking_active
             and pointer_landmark is not None
             and self.command_router.mode == "navigation"
+            and not self.command_router.mode_select_active
             and stable_gesture == "PEACE"
             and raw_gesture in {"PEACE", "UNKNOWN"}
             and self.scroll_controller.enabled
         )
 
     def _should_hold_pointer(self, tracking_active: bool) -> bool:
-        return tracking_active and self.command_router.mode == "navigation" and self.pointer_controller.enabled
+        return (
+            tracking_active
+            and self.command_router.mode == "navigation"
+            and not self.command_router.mode_select_active
+            and self.pointer_controller.enabled
+        )
 
     def _update_tracking_state(self, tracking_active: bool) -> None:
         if tracking_active:
@@ -1585,6 +1704,19 @@ class CameraGestureApp:
         )
 
     def _handle_command(self, command_event: CommandEvent) -> None:
+        if command_event.action_id in MODE_ACTION_TARGETS:
+            self._change_mode(
+                MODE_ACTION_TARGETS[command_event.action_id],
+                suppressed_gesture=MODE_ACTION_SOURCE_GESTURES.get(command_event.action_id),
+            )
+            return
+
+        if command_event.action_id == "CANCEL_MODE_SELECT":
+            self._remember_command("Mode select canceled")
+            self._set_status_message("Mode select canceled.")
+            self._debug("action=CANCEL_MODE_SELECT result=Mode select canceled")
+            return
+
         if command_event.action_id == "TOGGLE_PREVIEW":
             self.preview_visible = not self.preview_visible
             state = "visible" if self.preview_visible else "hidden"
@@ -1613,6 +1745,18 @@ class CameraGestureApp:
     def _remember_command(self, label: str) -> None:
         if not self.command_history or self.command_history[-1] != label:
             self.command_history.append(label)
+
+    def _change_mode(self, mode: str, suppressed_gesture: Optional[str] = None) -> None:
+        self.command_router.set_mode(mode, suppressed_gesture=suppressed_gesture)
+        self.pointer_controller.reset()
+        self.scroll_controller.reset()
+        label = "Desktop workflows" if mode == "desktop" else mode.title()
+        self._remember_command(f"{label} mode")
+        if suppressed_gesture is None:
+            self._set_status_message(f"Mode changed to {label}.")
+        else:
+            self._set_status_message(f"Mode changed to {label}. Release gesture before the next action.")
+        self._debug(f"mode={mode}")
 
     def _set_status_message(self, message: str) -> None:
         self.status_message = message
@@ -1822,6 +1966,13 @@ class CameraGestureApp:
             "x - pause or resume Windows action execution",
             "f - toggle fullscreen preview",
             "",
+            "Gesture mode switching:",
+            "Hold OPEN_PALM to open mode select",
+            "POINT - switch to Navigation mode",
+            "PEACE - switch to Accessibility mode",
+            "THUMBS_UP - switch to Desktop mode",
+            "FIST - cancel mode select",
+            "",
             "Navigation gestures:",
             "POINT - move the cursor while the pointing gesture is stable",
             "PINCH - left click",
@@ -1849,9 +2000,9 @@ class CameraGestureApp:
     @staticmethod
     def _draw_panel(frame, top_left: tuple[int, int], bottom_right: tuple[int, int], alpha: float = 0.72) -> None:
         overlay = frame.copy()
-        cv2.rectangle(overlay, top_left, bottom_right, (18, 18, 18), -1)
+        cv2.rectangle(overlay, top_left, bottom_right, (16, 18, 22), -1)
         cv2.addWeighted(overlay, alpha, frame, 1 - alpha, 0, frame)
-        cv2.rectangle(frame, top_left, bottom_right, (60, 60, 60), 1)
+        cv2.rectangle(frame, top_left, bottom_right, (85, 92, 104), 1)
 
     @staticmethod
     def _fit_text(text: str, max_chars: int) -> str:
@@ -1859,6 +2010,112 @@ class CameraGestureApp:
             return text
 
         return text[: max(0, max_chars - 3)] + "..."
+
+    @staticmethod
+    def _fit_text_to_width(text: str, max_width: int, scale: float, thickness: int) -> str:
+        if max_width <= 0:
+            return ""
+
+        if cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)[0][0] <= max_width:
+            return text
+
+        ellipsis = "..."
+        available_width = max_width - cv2.getTextSize(ellipsis, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)[0][0]
+        if available_width <= 0:
+            return ellipsis
+
+        trimmed = text
+        while trimmed and cv2.getTextSize(trimmed, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)[0][0] > available_width:
+            trimmed = trimmed[:-1]
+
+        return trimmed.rstrip() + ellipsis
+
+    @staticmethod
+    def _draw_pill(
+        frame,
+        text: str,
+        top_left: tuple[int, int],
+        max_width: int,
+        color: tuple[int, int, int],
+    ) -> int:
+        scale = 0.46
+        thickness = 1
+        text = CameraGestureApp._fit_text_to_width(text, max_width - 22, scale, thickness)
+        text_width, text_height = cv2.getTextSize(text, cv2.FONT_HERSHEY_SIMPLEX, scale, thickness)[0]
+        width = min(max_width, text_width + 22)
+        height = 26
+        bottom_right = (top_left[0] + width, top_left[1] + height)
+        cv2.rectangle(frame, top_left, bottom_right, (28, 31, 38), -1)
+        cv2.rectangle(frame, top_left, bottom_right, color, 1)
+        cv2.circle(frame, (top_left[0] + 10, top_left[1] + height // 2), 4, color, -1)
+        cv2.putText(
+            frame,
+            text,
+            (top_left[0] + 18, top_left[1] + 18),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            scale,
+            (236, 238, 242),
+            thickness,
+        )
+        return width
+
+    @staticmethod
+    def _draw_label_value(
+        frame,
+        label: str,
+        value: str,
+        origin: tuple[int, int],
+        max_width: int,
+        value_color: tuple[int, int, int] = (226, 229, 235),
+    ) -> None:
+        label_scale = 0.45
+        value_scale = 0.55
+        label_text = CameraGestureApp._fit_text_to_width(label.upper(), max_width, label_scale, 1)
+        cv2.putText(
+            frame,
+            label_text,
+            origin,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            label_scale,
+            (150, 158, 170),
+            1,
+        )
+        value_origin = (origin[0], origin[1] + 22)
+        value_text = CameraGestureApp._fit_text_to_width(value, max_width, value_scale, 2)
+        cv2.putText(
+            frame,
+            value_text,
+            value_origin,
+            cv2.FONT_HERSHEY_SIMPLEX,
+            value_scale,
+            value_color,
+            2,
+        )
+
+    @staticmethod
+    def _draw_progress_bar(
+        frame,
+        top_left: tuple[int, int],
+        width: int,
+        height: int,
+        progress: float,
+        color: tuple[int, int, int],
+    ) -> None:
+        clamped_progress = min(max(progress, 0.0), 1.0)
+        bottom_right = (top_left[0] + width, top_left[1] + height)
+        cv2.rectangle(frame, top_left, bottom_right, (48, 52, 62), -1)
+        cv2.rectangle(
+            frame,
+            top_left,
+            (top_left[0] + int(width * clamped_progress), bottom_right[1]),
+            color,
+            -1,
+        )
+        cv2.rectangle(frame, top_left, bottom_right, (224, 228, 236), 1)
+
+    @staticmethod
+    def _state_color(active: bool) -> tuple[int, int, int]:
+        return (78, 210, 128) if active else (112, 176, 255)
 
     def _draw_overlay(
         self,
@@ -1871,140 +2128,179 @@ class CameraGestureApp:
         scroll_state: ScrollState,
     ) -> None:
         frame_height, frame_width = frame.shape[:2]
-        padding = max(16, frame_width // 80)
-        top_height = max(285, frame_height // 3)
-        bottom_height = max(120, frame_height // 6)
-        left_panel_width = min(max(360, frame_width // 3), frame_width - (padding * 3) - 260)
-        right_panel_width = min(max(240, frame_width // 4), frame_width - (padding * 3) - left_panel_width)
-        top_left = (padding, padding)
-        top_mid = (padding + left_panel_width, padding)
-        top_right = (frame_width - padding, padding + top_height)
+        padding = max(12, frame_width // 96)
+        header_height = max(74, min(92, frame_height // 9))
+        bottom_height = max(82, min(98, frame_height // 8))
+        map_width = min(max(260, frame_width // 5), 320)
+        map_height = min(max(154, frame_height // 4), 210)
+
+        header_left = (padding, padding)
+        header_right = (frame_width - padding, padding + header_height)
+        map_left = (frame_width - map_width - padding, padding + header_height + padding)
+        map_right = (frame_width - padding, map_left[1] + map_height)
         bottom_left = (padding, frame_height - bottom_height - padding)
         bottom_right = (frame_width - padding, frame_height - padding)
-        title_scale = 0.85
-        body_scale = 0.58
-        small_scale = 0.5
-        line_height = 28
 
-        self._draw_panel(frame, top_left, (top_mid[0], top_right[1]))
-        self._draw_panel(frame, (top_mid[0] + padding, padding), top_right)
-        self._draw_panel(frame, bottom_left, bottom_right)
+        self._draw_panel(frame, header_left, header_right, alpha=0.42)
+        self._draw_panel(frame, map_left, map_right, alpha=0.46)
+        self._draw_panel(frame, bottom_left, bottom_right, alpha=0.48)
 
-        text_x = top_left[0] + padding
-        text_y = top_left[1] + 34
-        cv2.putText(frame, "Gesture Control", (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, title_scale, (255, 255, 255), 2)
-
-        pointer_text = "Pointer: " + pointer_state.label.upper()
-        if pointer_state.screen_position is not None:
-            pointer_text += f" ({pointer_state.screen_position[0]}, {pointer_state.screen_position[1]})"
-
-        scroll_text = "Scroll: " + scroll_state.label.upper()
-        if scroll_state.intensity > 0:
-            scroll_text += f" {scroll_state.intensity:.0%}"
-
-        light_text = f"Light: {self.last_frame_brightness:.0f}"
-        if self.low_light_boost_active:
-            light_text += " BOOST"
-
-        calibration_text = "Calibration: "
-        if self.calibration_active:
-            calibration_text += f"RECORDING {len(self.calibration_samples)}"
-        elif self.pointer_controller.calibration.enabled:
-            calibration_text += "ON"
-        else:
-            calibration_text += "OFF"
-
-        left_lines = [
-            f"Mode: {self.command_router.mode.title()}",
-            f"Tracking: {'ACTIVE' if tracking_active else 'SEARCHING'}",
-            f"Stable: {stable_prediction.name} | Raw: {raw_prediction.name}",
-            f"Actions: {'ENABLED' if self.system_controller.enabled else 'PAUSED'}",
-            pointer_text,
-            scroll_text,
-            light_text,
-            calibration_text,
-        ]
-
-        for index, line in enumerate(left_lines):
-            cv2.putText(
-                frame,
-                self._fit_text(line, 42),
-                (text_x, text_y + 38 + (index * line_height)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                body_scale,
-                (220, 220, 220) if index > 0 else (80, 220, 120),
-                2,
-            )
-
-        map_x = top_mid[0] + (padding * 2)
-        map_y = padding + 34
-        cv2.putText(frame, "Gesture Map", (map_x, map_y), cv2.FONT_HERSHEY_SIMPLEX, 0.72, (255, 255, 255), 2)
-        current_mode_actions = MODE_ACTIONS[self.command_router.mode]
-        if self.command_router.mode == "navigation":
-            action_lines = ["POINT: Move cursor"]
-        elif self.command_router.mode == "accessibility":
-            action_lines = ["POINT: Dictation"]
-        else:
-            action_lines = ["OPEN_PALM: Neutral"]
-        action_lines.extend(f"{gesture}: {label}" for gesture, (_, label) in current_mode_actions.items() if gesture != "POINT")
-
-        for index, line in enumerate(action_lines):
-            cv2.putText(
-                frame,
-                self._fit_text(line, 28),
-                (map_x, map_y + 34 + (index * 28)),
-                cv2.FONT_HERSHEY_SIMPLEX,
-                body_scale,
-                (220, 220, 220),
-                2,
-            )
-
-        pending_label = self._fit_text(f"Pending: {command_event.label}", 52)
-        status_label = self._fit_text(f"Status: {self.status_message}", 90)
-        recent_gestures = " -> ".join(list(self.history)[-3:]) if self.history else "None"
-        recent_commands = " | ".join(list(self.command_history)[-3:]) if self.command_history else "None"
-        history_label = self._fit_text(f"Recent gestures: {recent_gestures}", 90)
-        command_label = self._fit_text(f"Recent commands: {recent_commands}", 90)
-        controls_label = "Keys: q quit | r reset | 1 nav | 2 access | 3 desktop | c calibrate | v preview | x actions | f fullscreen"
-        controls_label = self._fit_text(controls_label, 100)
-
-        bottom_x = bottom_left[0] + padding
-        bottom_y = bottom_left[1] + 32
-        cv2.putText(frame, pending_label, (bottom_x, bottom_y), cv2.FONT_HERSHEY_SIMPLEX, 0.64, (255, 255, 255), 2)
-        cv2.putText(frame, status_label, (bottom_x, bottom_y + 28), cv2.FONT_HERSHEY_SIMPLEX, small_scale, (220, 220, 220), 2)
-
-        progress_left = bottom_x
-        progress_top = bottom_y + 44
-        progress_width = min(420, frame_width - (padding * 6))
-        progress_height = 18
-        cv2.rectangle(frame, (progress_left, progress_top), (progress_left + progress_width, progress_top + progress_height), (70, 70, 70), -1)
-        cv2.rectangle(
-            frame,
-            (progress_left, progress_top),
-            (progress_left + int(progress_width * command_event.progress), progress_top + progress_height),
-            (80, 220, 120),
-            -1,
-        )
-        cv2.rectangle(frame, (progress_left, progress_top), (progress_left + progress_width, progress_top + progress_height), (255, 255, 255), 1)
-
-        progress_text = f"Hold: {command_event.progress:.0%}"
-        if command_event.blocked_reason:
-            progress_text += f" | {command_event.blocked_reason}"
-            if command_event.cooldown_remaining > 0:
-                progress_text += f" ({command_event.cooldown_remaining:.1f}s)"
-
+        title_x = header_left[0] + padding
+        title_y = header_left[1] + 28
         cv2.putText(
             frame,
-            self._fit_text(progress_text, 55),
-            (progress_left + progress_width + 18, progress_top + 14),
+            "Gesture Based System",
+            (title_x, title_y),
             cv2.FONT_HERSHEY_SIMPLEX,
-            small_scale,
-            (120, 200, 255) if command_event.blocked_reason else (220, 220, 220),
+            0.68,
+            (246, 248, 252),
             2,
         )
-        cv2.putText(frame, history_label, (bottom_x, progress_top + 40), cv2.FONT_HERSHEY_SIMPLEX, small_scale, (220, 220, 220), 2)
-        cv2.putText(frame, command_label, (bottom_x, progress_top + 64), cv2.FONT_HERSHEY_SIMPLEX, small_scale, (220, 220, 220), 2)
-        cv2.putText(frame, controls_label, (bottom_x, progress_top + 88), cv2.FONT_HERSHEY_SIMPLEX, small_scale, (220, 220, 220), 2)
+        cv2.putText(
+            frame,
+            "Hands-free computer control prototype",
+            (title_x, title_y + 24),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (188, 195, 205),
+            1,
+        )
+
+        pill_y = header_left[1] + 16
+        pill_x = title_x + min(360, max(270, frame_width // 4))
+        mode_pill = "Mode Select" if self.command_router.mode_select_active else self.command_router.mode.title()
+        for text, color in (
+            (mode_pill, (120, 200, 255)),
+            ("Tracking" if tracking_active else "Searching", self._state_color(tracking_active)),
+            ("Actions on" if self.system_controller.enabled else "Actions paused", self._state_color(self.system_controller.enabled)),
+        ):
+            pill_width = self._draw_pill(frame, text, (pill_x, pill_y), max(105, frame_width // 9), color)
+            pill_x += pill_width + 10
+
+        controls_button_reserved_width = 170
+        gesture_width = max(170, header_right[0] - pill_x - padding - controls_button_reserved_width)
+        if gesture_width > 160:
+            self._draw_label_value(
+                frame,
+                "Stable gesture",
+                stable_prediction.name,
+                (pill_x, header_left[1] + 20),
+                gesture_width,
+                (80, 220, 120) if stable_prediction.name != "UNKNOWN" else (210, 210, 210),
+            )
+
+        pointer_text = pointer_state.label
+        if pointer_state.screen_position is not None:
+            pointer_text += f" at {pointer_state.screen_position[0]}, {pointer_state.screen_position[1]}"
+
+        scroll_text = scroll_state.label
+        if scroll_state.intensity > 0:
+            scroll_text += f" ({scroll_state.intensity:.0%})"
+
+        light_text = f"{self.last_frame_brightness:.0f}"
+        if self.low_light_boost_active:
+            light_text += " with boost"
+
+        if self.calibration_active:
+            calibration_text = f"Recording {len(self.calibration_samples)} samples"
+        elif self.pointer_controller.calibration.enabled:
+            calibration_text = "Saved range on"
+        else:
+            calibration_text = "Off"
+
+        map_x = map_left[0] + padding
+        map_y = map_left[1] + 26
+        map_width = map_right[0] - map_x - padding
+        map_title = "Mode Select" if self.command_router.mode_select_active else "Gesture Map"
+        cv2.putText(frame, map_title, (map_x, map_y), cv2.FONT_HERSHEY_SIMPLEX, 0.54, (246, 248, 252), 2)
+        if self.command_router.mode_select_active:
+            action_lines = [
+                "POINT: Navigation",
+                "PEACE: Accessibility",
+                "THUMBS_UP: Desktop",
+                "FIST: Cancel",
+            ]
+        else:
+            current_mode_actions = MODE_ACTIONS[self.command_router.mode]
+            if self.command_router.mode == "navigation":
+                action_lines = ["POINT: Move cursor"]
+            elif self.command_router.mode == "accessibility":
+                action_lines = ["POINT: Dictation"]
+            else:
+                action_lines = ["OPEN_PALM: Neutral"]
+            action_lines.extend(f"{gesture}: {label}" for gesture, (_, label) in current_mode_actions.items() if gesture != "POINT")
+
+        row_y = map_y + 26
+        row_spacing = 23
+        max_rows = max(1, (map_right[1] - row_y - padding) // row_spacing)
+        for index, line in enumerate(action_lines):
+            if index >= max_rows:
+                break
+
+            row_top = row_y + (index * row_spacing) - 16
+            if stable_prediction.name and line.startswith(stable_prediction.name + ":"):
+                cv2.rectangle(frame, (map_x - 6, row_top), (map_right[0] - padding, row_top + 22), (36, 64, 48), -1)
+
+            cv2.putText(
+                frame,
+                self._fit_text_to_width(line, map_width, 0.43, 1),
+                (map_x, row_y + (index * row_spacing)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.43,
+                (226, 229, 235),
+                1,
+            )
+
+        bottom_x = bottom_left[0] + padding
+        bottom_y = bottom_left[1] + 25
+        bottom_width = bottom_right[0] - bottom_x - padding
+        pending_width = min(max(270, bottom_width // 3), 420)
+        pending_label = f"Pending: {command_event.label} | Hold {command_event.progress:.0%}"
+        cv2.putText(
+            frame,
+            self._fit_text_to_width(pending_label, pending_width, 0.54, 2),
+            (bottom_x, bottom_y),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.54,
+            (255, 255, 255),
+            2,
+        )
+
+        progress_left = bottom_x + pending_width + 18
+        progress_top = bottom_y - 15
+        progress_width = max(180, bottom_right[0] - progress_left - padding)
+        progress_color = (120, 200, 255) if command_event.blocked_reason else (80, 220, 120)
+        self._draw_progress_bar(frame, (progress_left, progress_top), progress_width, 16, command_event.progress, progress_color)
+        blocked_text = ""
+        if command_event.blocked_reason:
+            blocked_text = f" | {command_event.blocked_reason}"
+            if command_event.cooldown_remaining > 0:
+                blocked_text += f" ({command_event.cooldown_remaining:.1f}s)"
+
+        recent_gestures = " -> ".join(list(self.history)[-3:]) if self.history else "None"
+        recent_commands = " | ".join(list(self.command_history)[-3:]) if self.command_history else "None"
+        summary_line = (
+            f"Pointer: {pointer_text} | Scroll: {scroll_text} | Light: {light_text} | "
+            f"Calibration: {calibration_text}"
+        )
+        cv2.putText(
+            frame,
+            self._fit_text_to_width(summary_line, bottom_width, 0.42, 1),
+            (bottom_x, bottom_y + 28),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.42,
+            (226, 229, 235),
+            1,
+        )
+        cv2.putText(
+            frame,
+            self._fit_text_to_width(f"{self.status_message}{blocked_text} | Gestures: {recent_gestures} | Commands: {recent_commands}", bottom_width, 0.4, 1),
+            (bottom_x, bottom_y + 53),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            (188, 195, 205),
+            1,
+        )
 
 
 def summarize_debug_log(log_path: Path) -> None:
