@@ -20,10 +20,11 @@ Touch-free gesture recognition prototype for an HCI class final project.
 - `FIST` -> Back / Escape in Navigation mode, pause or resume actions in Accessibility mode
 - `POINT` -> Cursor movement in Navigation mode, Windows dictation in Accessibility mode
 - `PINCH` -> Left click in Navigation mode
+- `TWO_FINGER_PINCH` -> Right click in Navigation mode
 - `PEACE` -> Scroll mode in Navigation mode, hide or show preview in Accessibility mode
 - `THUMBS_UP` -> Select / Enter in Navigation mode, Windows Narrator in Accessibility mode
 
-In Navigation mode, hold `POINT` to move the cursor. Hold `PEACE` to enter scroll mode, then move the hand above or below the entry point to scroll up or down.
+In Navigation mode, hold `POINT` to move the cursor. Touch thumb to index finger for `PINCH` left click, or do the same pinch with the index and middle fingertips held together for `TWO_FINGER_PINCH` right click. Hold `PEACE` to enter scroll mode, then move the hand above or below the entry point to scroll up or down.
 
 In Desktop mode:
 - `PINCH` -> app switch
@@ -78,6 +79,8 @@ Save current tuning and any calibration changes:
 python GestureSystem.py --save-profile
 ```
 
+You can also manage profiles inside camera mode. Open the `Controls` panel and click `Load Profile` to apply the saved profile, `Save Profile` to write the current tuning and calibration, or `Reset Defaults` to restore default tuning, clear calibration, and save those defaults. Keyboard shortcuts: `l` loads the saved profile, `s` saves the current profile, and `d` resets defaults.
+
 Demo mode:
 ```bash
 python GestureSystem.py --demo
@@ -85,6 +88,8 @@ python GestureSystem.py --demo
 
 ## Calibration
 Press `c` in camera mode to start pointer calibration. Move your pointing finger around the comfortable area you want to use for cursor control, then press `c` again to save the range for the current session.
+
+While calibration is active, pointer movement and gesture actions are paused so calibration samples are not interrupted by accidental clicks or scrolls.
 
 Add `--save-profile` if you want that calibration written to `gesture_profile.json`. Use `--clear-calibration` to ignore a saved calibration for one run, or `--reset-profile` to ignore all saved profile settings.
 
@@ -98,4 +103,7 @@ Add `--save-profile` if you want that calibration written to `gesture_profile.js
 - `c` starts or saves pointer calibration
 - `v` hides or shows the preview
 - `x` pauses or resumes Windows action execution
+- `l` loads the saved profile into the running app
+- `s` saves the current tuning and calibration profile
+- `d` resets tuning and calibration to defaults and saves that default profile
 - `f` toggles fullscreen preview

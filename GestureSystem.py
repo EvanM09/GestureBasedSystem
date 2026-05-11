@@ -43,7 +43,8 @@ GESTURE_ACTIONS = {
     "OPEN_PALM": "Open hand",
     "FIST": "Stop",
     "POINT": "Move cursor",
-    "PINCH": "Click",
+    "PINCH": "Left click",
+    "TWO_FINGER_PINCH": "Right click",
     "PEACE": "Scroll",
     "THUMBS_UP": "Confirm / Enter",
     "UNKNOWN": "Waiting for a clear gesture",
@@ -62,6 +63,7 @@ MODE_ACTIONS = {
     "navigation": {
         "PEACE": ("SCROLL_MODE", "Scroll mode"),
         "PINCH": ("LEFT_CLICK", "Left click"),
+        "TWO_FINGER_PINCH": ("RIGHT_CLICK", "Right click"),
         "THUMBS_UP": ("CONFIRM", "Confirm / Enter"),
         "FIST": ("CANCEL", "Back / Escape"),
     },
@@ -156,7 +158,7 @@ class PointerCalibration:
 
 @dataclass(frozen=True)
 class AppConfig:
-    activation_frames: int = 12
+    activation_frames: int = 15
     stable_window_size: int = 7
     stable_count: int = 4
     command_cooldown_seconds: float = 1.0
@@ -696,7 +698,7 @@ class GestureCommandRouter:
     def __init__(
         self,
         mode: str = "navigation",
-        activation_frames: int = 12,
+        activation_frames: int = 15,
         cooldown_seconds: float = 1.0,
         action_cooldowns: Optional[dict[str, float]] = None,
     ) -> None:
@@ -953,6 +955,9 @@ class GestureRecognizer:
         if all(states.values()):
             return GesturePrediction("OPEN_PALM", GESTURE_ACTIONS["OPEN_PALM"], 0.95)
 
+        if self._is_two_finger_pinch(points):
+            return GesturePrediction("TWO_FINGER_PINCH", GESTURE_ACTIONS["TWO_FINGER_PINCH"], 0.88)
+
         if self._is_pinch(points):
             return GesturePrediction("PINCH", GESTURE_ACTIONS["PINCH"], 0.91)
 
@@ -1050,6 +1055,29 @@ class GestureRecognizer:
         relaxed_fingers = sum((curled["middle"], curled["ring"], curled["pinky"]))
         return pinch_distance < 0.1 and index_reach > 0.06 and thumb_reach > 0.05 and relaxed_fingers >= 2
 
+    def _is_two_finger_pinch(self, points: list) -> bool:
+        curled = self._curled_finger_states(points)
+        palm_scale = self._palm_scale(points)
+        thumb_index_distance = self._distance(points[self.THUMB_TIP], points[self.INDEX_TIP])
+        thumb_middle_distance = self._distance(points[self.THUMB_TIP], points[self.MIDDLE_TIP])
+        index_middle_distance = self._distance(points[self.INDEX_TIP], points[self.MIDDLE_TIP])
+        index_span, index_straightness = self._finger_metrics(points, self.INDEX_TIP, self.INDEX_PIP, self.INDEX_MCP)
+        middle_span, middle_straightness = self._finger_metrics(points, self.MIDDLE_TIP, self.MIDDLE_PIP, self.MIDDLE_MCP)
+        thumb_reach = self._distance(points[self.THUMB_TIP], points[self.THUMB_MCP])
+        support_fingers_folded = curled["ring"] and curled["pinky"]
+
+        return (
+            thumb_index_distance < max(0.105, palm_scale * 0.95)
+            and thumb_middle_distance < max(0.13, palm_scale * 1.25)
+            and index_middle_distance < max(0.065, palm_scale * 0.65)
+            and index_span > (palm_scale * 0.48)
+            and index_straightness > 0.5
+            and middle_span > (palm_scale * 0.42)
+            and middle_straightness > 0.42
+            and thumb_reach > (palm_scale * 0.42)
+            and support_fingers_folded
+        )
+
     def is_pinch_candidate(self, landmarks: Iterable) -> bool:
         points = list(landmarks)
         pinch_distance = self._distance(points[self.THUMB_TIP], points[self.INDEX_TIP])
@@ -1141,7 +1169,7 @@ class CameraGestureApp:
             cooldown_seconds=self.config.command_cooldown_seconds,
             action_cooldowns=ACTION_COOLDOWNS,
         )
-        self.status_message = "System ready. Point to aim, pinch to click, peace sign to scroll."
+        self.status_message = "System ready. Point to aim, pinch to left click, two-finger pinch to right click."
         self.status_message_frames = 180
         self.tracking_lost_frames = 0
         self.tracking_was_active = False
@@ -1166,6 +1194,9 @@ class CameraGestureApp:
         self.controls_panel_visible = False
         self.controls_button: Optional[OverlayButton] = None
         self.controls_close_button: Optional[OverlayButton] = None
+        self.profile_load_button: Optional[OverlayButton] = None
+        self.profile_save_button: Optional[OverlayButton] = None
+        self.profile_reset_button: Optional[OverlayButton] = None
 
         if self.config.debug_log_path is not None:
             self.config.debug_log_path.parent.mkdir(parents=True, exist_ok=True)
@@ -1297,7 +1328,7 @@ class CameraGestureApp:
                     self.preview_visible = not self.preview_visible
                     state = "visible" if self.preview_visible else "hidden"
                     self._set_status_message(f"Preview is now {state}.")
-                if key == ord("c"):
+                if key in {ord("c"), ord("C")}:
                     self._toggle_calibration()
                 if key == ord("x"):
                     self.system_controller.enabled = not self.system_controller.enabled
@@ -1306,6 +1337,12 @@ class CameraGestureApp:
                         self.scroll_controller.reset()
                     state = "enabled" if self.system_controller.enabled else "paused"
                     self._set_status_message(f"System actions are now {state}.")
+                if key in {ord("s"), ord("S")}:
+                    self._save_profile_from_app()
+                if key in {ord("l"), ord("L")}:
+                    self._load_profile_from_app()
+                if key in {ord("d"), ord("D")}:
+                    self._reset_profile_defaults()
                 if key == ord("f"):
                     self.fullscreen_enabled = not self.fullscreen_enabled
                     fullscreen_flag = cv2.WINDOW_FULLSCREEN if self.fullscreen_enabled else cv2.WINDOW_NORMAL
@@ -1379,7 +1416,14 @@ class CameraGestureApp:
         self._push_history(stable_prediction.name)
         now = time.monotonic()
 
-        if self._should_drive_pointer(tracking_active, stable_prediction.name, raw_prediction.name, pointer_landmark, pinch_candidate):
+        if self.calibration_active:
+            self.pointer_controller.release()
+            self.scroll_controller.release()
+            sample_count = len(self.calibration_samples)
+            progress = min(sample_count / 90.0, 1.0)
+            command_event = CommandEvent(None, f"Calibrating pointer range ({sample_count} samples)", progress, False)
+            pointer_state = self.pointer_controller.hold_state("Calibrating")
+        elif self._should_drive_pointer(tracking_active, stable_prediction.name, raw_prediction.name, pointer_landmark, pinch_candidate):
             self.scroll_controller.release()
             pointer_state = self.pointer_controller.update(pointer_landmark.x, pointer_landmark.y, frame_width, frame_height)
         elif self._should_scroll(tracking_active, stable_prediction.name, raw_prediction.name, pointer_landmark):
@@ -1407,9 +1451,10 @@ class CameraGestureApp:
         self._draw_scroll_guides(frame, scroll_state)
         self._draw_calibration_guides(frame, frame_width, frame_height)
 
-        command_event = self.command_router.update(stable_prediction.name, now)
-        if command_event.executed:
-            self._handle_command(command_event)
+        if not self.calibration_active:
+            command_event = self.command_router.update(stable_prediction.name, now)
+            if command_event.executed:
+                self._handle_command(command_event)
 
         self._write_debug_sample(
             now,
@@ -1494,7 +1539,8 @@ class CameraGestureApp:
             and self.command_router.mode == "navigation"
             and not self.command_router.mode_select_active
             and stable_gesture == "POINT"
-            and raw_gesture != "PINCH"
+            and raw_gesture not in {"PINCH", "TWO_FINGER_PINCH"}
+            and not pinch_candidate
             and self.pointer_controller.enabled
         )
 
@@ -1563,6 +1609,7 @@ class CameraGestureApp:
         self.calibration_active = True
         self.calibration_samples.clear()
         self.calibration_started_at = time.monotonic()
+        self.command_router.reset_hold()
         self.pointer_controller.reset()
         self.scroll_controller.reset()
         self._set_status_message("Calibration started. Point around your comfortable movement area, then press c again.")
@@ -1577,9 +1624,10 @@ class CameraGestureApp:
 
     def _finish_calibration(self) -> None:
         self.calibration_active = False
+        self.command_router.reset_hold()
 
         if len(self.calibration_samples) < 15:
-            self._set_status_message("Calibration canceled. Not enough tracked samples.")
+            self._set_status_message(f"Calibration canceled. Only {len(self.calibration_samples)} tracked samples.")
             return
 
         xs = [sample[0] for sample in self.calibration_samples]
@@ -1623,11 +1671,118 @@ class CameraGestureApp:
         try:
             save_profile_settings(
                 self.profile_path,
-                replace(self.config, pointer_calibration=self.pointer_controller.calibration),
+                self._current_profile_config(),
             )
         except OSError as error:
             self._set_status_message(f"Profile could not be saved: {error}")
             self._debug(f"profile_save_failed={error}")
+
+    def _current_profile_config(self) -> AppConfig:
+        return replace(
+            self.config,
+            pointer_calibration=self.pointer_controller.calibration,
+        )
+
+    def _save_profile_from_app(self) -> None:
+        if self.profile_path is None:
+            self._set_status_message("Profile save unavailable. No profile path was configured.")
+            return
+
+        try:
+            save_profile_settings(self.profile_path, self._current_profile_config())
+        except OSError as error:
+            self._set_status_message(f"Profile could not be saved: {error}")
+            self._debug(f"profile_save_failed={error}")
+            return
+
+        self._set_status_message(f"Profile saved to {self.profile_path.name}.")
+        self._debug(f"profile_saved={self.profile_path}")
+
+    def _load_profile_from_app(self) -> None:
+        if self.profile_path is None:
+            self._set_status_message("Profile load unavailable. No profile path was configured.")
+            return
+
+        if not self.profile_path.exists():
+            self._set_status_message(f"No saved profile found at {self.profile_path.name}.")
+            return
+
+        settings = load_profile_settings(self.profile_path)
+        if not settings:
+            self._set_status_message(f"Profile could not be loaded from {self.profile_path.name}.")
+            return
+
+        try:
+            loaded_config = replace(
+                self.config,
+                **settings,
+                debug_logging=self.config.debug_logging,
+                debug_log_path=self.config.debug_log_path,
+                debug_log_interval_frames=self.config.debug_log_interval_frames,
+            )
+        except TypeError as error:
+            self._set_status_message(f"Profile could not be applied: {error}")
+            self._debug(f"profile_apply_failed={error}")
+            return
+
+        self._apply_runtime_config(loaded_config)
+        self._set_status_message(f"Profile loaded from {self.profile_path.name}.")
+        self._debug(f"profile_loaded={self.profile_path}")
+
+    def _reset_profile_defaults(self) -> None:
+        default_config = replace(
+            AppConfig(),
+            debug_logging=self.config.debug_logging,
+            debug_log_path=self.config.debug_log_path,
+            debug_log_interval_frames=self.config.debug_log_interval_frames,
+        )
+        self._apply_runtime_config(default_config)
+
+        if self.profile_path is None:
+            self._set_status_message("Default settings applied for this session.")
+            return
+
+        try:
+            save_profile_settings(self.profile_path, self._current_profile_config())
+        except OSError as error:
+            self._set_status_message(f"Defaults applied, but profile could not be saved: {error}")
+            self._debug(f"profile_reset_save_failed={error}")
+            return
+
+        self._set_status_message(f"Default settings applied and saved to {self.profile_path.name}.")
+        self._debug(f"profile_reset_defaults={self.profile_path}")
+
+    def _apply_runtime_config(self, config: AppConfig) -> None:
+        self.config = config
+        self.stabilizer = GestureStabilizer(
+            window_size=self.config.stable_window_size,
+            stable_count=self.config.stable_count,
+        )
+        self.pointer_controller.smoothing = min(max(self.config.pointer_smoothing, 0.55), 1.0)
+        self.pointer_controller.frame_margin = min(max(self.config.pointer_margin, 0.0), 0.45)
+        self.pointer_controller.enabled = self.config.pointer_enabled
+        self.pointer_controller.set_calibration(self.config.pointer_calibration)
+        self.scroll_controller.enabled = self.config.pointer_enabled
+        self.scroll_controller.deadzone = min(max(self.config.scroll_deadzone, 0.02), 0.2)
+        self.scroll_controller.max_deflection = max(self.config.scroll_max_deflection, self.scroll_controller.deadzone + 0.01)
+        self.scroll_controller.interval_seconds = max(0.04, self.config.scroll_interval_seconds)
+        self.scroll_controller.max_wheel_clicks = max(1, self.config.scroll_max_wheel_clicks)
+        self.command_router = GestureCommandRouter(
+            mode=self.command_router.mode,
+            activation_frames=self.config.activation_frames,
+            cooldown_seconds=self.config.command_cooldown_seconds,
+            action_cooldowns=ACTION_COOLDOWNS,
+        )
+        inverse_gamma = 1.0 / max(0.2, self.config.low_light_gamma)
+        self.low_light_lookup_table = np.array(
+            [min(255, max(0, round(((index / 255.0) ** inverse_gamma) * 255))) for index in range(256)],
+            dtype=np.uint8,
+        )
+        self.calibration_active = False
+        self.calibration_samples.clear()
+        self.history.clear()
+        self.pointer_controller.reset()
+        self.scroll_controller.reset()
 
     def _draw_pointer_guides(
         self,
@@ -1858,6 +2013,19 @@ class CameraGestureApp:
         if event != cv2.EVENT_LBUTTONDOWN:
             return
 
+        if self.controls_panel_visible:
+            if self.profile_load_button is not None and self.profile_load_button.contains(x, y):
+                self._load_profile_from_app()
+                return
+
+            if self.profile_save_button is not None and self.profile_save_button.contains(x, y):
+                self._save_profile_from_app()
+                return
+
+            if self.profile_reset_button is not None and self.profile_reset_button.contains(x, y):
+                self._reset_profile_defaults()
+                return
+
         if self.controls_panel_visible and self.controls_close_button is not None:
             if self.controls_close_button.contains(x, y):
                 self.controls_panel_visible = False
@@ -1895,6 +2063,9 @@ class CameraGestureApp:
             self._draw_controls_panel(frame)
         else:
             self.controls_close_button = None
+            self.profile_load_button = None
+            self.profile_save_button = None
+            self.profile_reset_button = None
 
     def _draw_controls_panel(self, frame) -> None:
         frame_height, frame_width = frame.shape[:2]
@@ -1925,9 +2096,26 @@ class CameraGestureApp:
         text_y = top_left[1] + 34
         cv2.putText(frame, "Controls and Keybinds", (text_x, text_y), cv2.FONT_HERSHEY_SIMPLEX, 0.78, (255, 255, 255), 2)
 
+        button_top = top_left[1] + 56
+        button_width = 152
+        button_height = 34
+        button_gap = 12
+        load_left = (text_x, button_top)
+        load_right = (load_left[0] + button_width, load_left[1] + button_height)
+        save_left = (load_right[0] + button_gap, button_top)
+        save_right = (save_left[0] + button_width, save_left[1] + button_height)
+        reset_left = (save_right[0] + button_gap, button_top)
+        reset_right = (reset_left[0] + button_width, reset_left[1] + button_height)
+        self.profile_load_button = OverlayButton("Load Profile", load_left, load_right)
+        self.profile_save_button = OverlayButton("Save Profile", save_left, save_right)
+        self.profile_reset_button = OverlayButton("Reset Defaults", reset_left, reset_right)
+        self._draw_overlay_button(frame, self.profile_load_button, (120, 200, 255))
+        self._draw_overlay_button(frame, self.profile_save_button, (80, 220, 120))
+        self._draw_overlay_button(frame, self.profile_reset_button, (120, 200, 255))
+
         lines = self._controls_help_lines()
         line_height = 23
-        y = text_y + 34
+        y = button_top + button_height + 30
         max_lines = max(1, (bottom_right[1] - y - 16) // line_height)
 
         for index, line in enumerate(lines[:max_lines]):
@@ -1950,6 +2138,26 @@ class CameraGestureApp:
             )
             y += line_height
 
+    @staticmethod
+    def _draw_overlay_button(frame, button: OverlayButton, color: tuple[int, int, int]) -> None:
+        cv2.rectangle(frame, button.top_left, button.bottom_right, (30, 34, 42), -1)
+        cv2.rectangle(frame, button.top_left, button.bottom_right, color, 1)
+        label = CameraGestureApp._fit_text_to_width(
+            button.label,
+            button.bottom_right[0] - button.top_left[0] - 18,
+            0.46,
+            1,
+        )
+        cv2.putText(
+            frame,
+            label,
+            (button.top_left[0] + 10, button.top_left[1] + 22),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.46,
+            (246, 248, 252),
+            1,
+        )
+
     def _controls_help_lines(self) -> list[str]:
         return [
             "Mouse overlay:",
@@ -1964,7 +2172,15 @@ class CameraGestureApp:
             "c - start pointer calibration; press c again to save the comfortable movement range",
             "v - hide or show the camera preview while keeping tracking active",
             "x - pause or resume Windows action execution",
+            "s - save the current tuning and calibration profile",
+            "l - load the saved profile into the running app",
+            "d - reset tuning and calibration to defaults, then save the default profile",
             "f - toggle fullscreen preview",
+            "",
+            "Profile buttons:",
+            "Load Profile - applies saved timing, pointer, scroll, confidence, and calibration settings",
+            "Save Profile - writes current timing, pointer, scroll, confidence, and calibration settings",
+            "Reset Defaults - restores default tuning, clears calibration, and saves those defaults",
             "",
             "Gesture mode switching:",
             "Hold OPEN_PALM to open mode select",
@@ -1976,6 +2192,7 @@ class CameraGestureApp:
             "Navigation gestures:",
             "POINT - move the cursor while the pointing gesture is stable",
             "PINCH - left click",
+            "TWO_FINGER_PINCH - right click by pinching with index and middle together",
             "PEACE - scroll mode; move above or below the anchor point to scroll",
             "THUMBS_UP - confirm or press Enter",
             "FIST - back or cancel",
@@ -1994,7 +2211,7 @@ class CameraGestureApp:
             "FIST - show desktop",
             "",
             "Safety:",
-            "Use --no-actions for simulation. Use --save-profile to persist calibration and tuning.",
+            "Use --no-actions for simulation. The Controls panel can save or reset profiles.",
         ]
 
     @staticmethod
@@ -2425,7 +2642,7 @@ def run_demo_mode() -> None:
             continue
 
         if raw_text not in GESTURE_ACTIONS or raw_text == "UNKNOWN":
-            print("Unknown gesture. Try OPEN_PALM, FIST, POINT, PINCH, PEACE, or THUMBS_UP.")
+            print("Unknown gesture. Try OPEN_PALM, FIST, POINT, PINCH, TWO_FINGER_PINCH, PEACE, or THUMBS_UP.")
             continue
 
         print(f"Detected gesture: {raw_text}")
