@@ -113,7 +113,7 @@ Add `--save-profile` if you want that calibration written to `gesture_profile.js
 
 ## Controls
 - Click the `Controls` button in the camera overlay to show or hide a full controls and gesture reference.
-- `q` quits camera mode
+- Click the window close button or press `q` to quit camera mode
 - `r` clears the current gesture history
 - `1` switches to Navigation mode
 - `2` switches to Accessibility mode

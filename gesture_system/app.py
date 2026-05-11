@@ -249,7 +249,7 @@ class CameraGestureApp:
                 cv2.imshow(self.window_name, display_frame)
                 key = cv2.waitKey(1) & 0xFF
 
-                if key == ord("q"):
+                if key == ord("q") or self._window_should_close():
                     break
                 if key == ord("r"):
                     self._reset_tracking_state("Gesture and command history cleared.")
@@ -296,6 +296,12 @@ class CameraGestureApp:
                 self.debug_log_file.close()
             if self.save_profile and self.profile_path is not None:
                 self._save_profile()
+
+    def _window_should_close(self) -> bool:
+        try:
+            return cv2.getWindowProperty(self.window_name, cv2.WND_PROP_VISIBLE) < 1
+        except cv2.error:
+            return True
 
     def _process_frame(self, frame):
         raw_prediction = GesturePrediction("UNKNOWN", GESTURE_ACTIONS["UNKNOWN"], 0.0)
