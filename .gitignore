@@ -1,3 +1,5 @@
+__pycache__/
+*.pyc
 PLAN.MD
 requirements.txt
 requirments.txt

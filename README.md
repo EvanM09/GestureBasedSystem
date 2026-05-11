@@ -15,6 +15,19 @@ Touch-free gesture recognition prototype for an HCI class final project.
 - Can summarize CSV telemetry logs for evaluation
 - Includes a keyboard-driven `--demo` fallback for presentation safety
 
+## Project Layout
+- `GestureSystem.py` keeps the original launch command working.
+- `gesture_system/cli.py` parses command-line options and starts the app.
+- `gesture_system/app.py` owns webcam capture, MediaPipe setup, frame processing, and overlay drawing.
+- `gesture_system/recognizer.py` recognizes raw gestures and stabilizes predictions.
+- `gesture_system/commands.py` maps stable gestures to mode-specific commands.
+- `gesture_system/controls.py` handles pointer and scroll behavior.
+- `gesture_system/system.py` sends Windows mouse and keyboard actions.
+- `gesture_system/config.py` stores tuning, calibration, and profile helpers.
+- `gesture_system/debug.py` summarizes CSV telemetry logs.
+- `gesture_system/demo.py` runs the keyboard-only fallback.
+- `gesture_system/constants.py` and `gesture_system/models.py` hold shared action maps and dataclasses.
+
 ## Supported Gestures
 - `OPEN_PALM` -> Ready / no action
 - `FIST` -> Back / Escape in Navigation mode, pause or resume actions in Accessibility mode
@@ -47,6 +60,11 @@ python GestureSystem.py --model path\to\hand_landmarker.task
 Camera mode:
 ```bash
 python GestureSystem.py
+```
+
+Package entry point:
+```bash
+python -m gesture_system
 ```
 
 Safe simulation mode:
